@@ -23,16 +23,23 @@ def extract_price_from_message(message: str, app_name: Optional[str] = None) -> 
     - Taobao: "商家：XXX，商品单价¥XX.X，打包费¥X.X，配送费¥X.X，合计¥XX.X"
     
     Special handling for "凑单" (make up order) scenario:
-    - If "差X元起送" is detected, total_fee should be 0 (cannot checkout yet)
-    - price = 商品单价, delivery_fee = 配送费, total_fee = 0
-    
+    - If "差X元起送" is detected, the quote CANNOT be checked out yet.
+      It must NOT be represented as a 0-yuan total (a previous version wrote
+      total_fee = 0.0 here, which let an un-orderable quote win "lowest
+      price" selection). Instead total_fee is None (unknown / not payable),
+      checkout_ready is False and ineligibility_reason explains why.
+    - A genuinely free but checkout-ready quote keeps total_fee = 0.0 with
+      checkout_ready = True and remains eligible for lowest-price selection.
+
     Args:
         message: Finish message from agent
         app_name: App name for format detection (optional)
-        
+
     Returns:
-        dict with keys: price (商品单价, may be None), delivery_fee (配送费), 
-        pack_fee (包装费), total_fee (总计, may be None)
+        dict with keys: price (商品单价, may be None), delivery_fee (配送费),
+        pack_fee (包装费), total_fee (总计, may be None),
+        checkout_ready (bool: only True when a payable total was confirmed
+        and no blocker was detected), ineligibility_reason (str or None)
         or None if both price and total_fee extraction fail
     """
     if not message:
@@ -72,7 +79,6 @@ def extract_price_from_message(message: str, app_name: Optional[str] = None) -> 
         ])
     
     if is_minimum_price_not_met:
-        total_fee = 0.0
         if price is None:
             price = _extract_price_by_patterns(message, [
                 r"券后约?[：:]?\s*¥?\s*(\d+(?:\.\d+)?)",
@@ -86,19 +92,93 @@ def extract_price_from_message(message: str, app_name: Optional[str] = None) -> 
                 'price': price or 0.0,
                 'delivery_fee': delivery_fee,
                 'pack_fee': pack_fee,
-                'total_fee': 0.0
+                # 未达起送 = 金额未确认、不可下单，绝不能记为 0 元。
+                'total_fee': None,
+                'checkout_ready': False,
+                'ineligibility_reason': 'minimum_order_not_met',
             }
         return None
-    
+
+    blocker_reason = detect_checkout_blocker(message)
+    if blocker_reason is not None:
+        if total_fee is not None or price is not None:
+            return {
+                'price': price if price is not None else None,
+                'delivery_fee': delivery_fee,
+                'pack_fee': pack_fee,
+                'total_fee': None,
+                'checkout_ready': False,
+                'ineligibility_reason': blocker_reason,
+            }
+        return None
+
     if total_fee is not None or price is not None:
         return {
             'price': price if price is not None else None,
             'delivery_fee': delivery_fee,
             'pack_fee': pack_fee,
-            'total_fee': total_fee if total_fee is not None else None
+            'total_fee': total_fee if total_fee is not None else None,
+            # 只有拿到了已确认的应付总额才算可下单；仅有单价时金额未知。
+            'checkout_ready': total_fee is not None,
+            'ineligibility_reason': None if total_fee is not None else 'total_unknown',
         }
-    
+
     return None
+
+
+# 明确表示当前不可下单的页面信号 -> 资格原因代码
+_CHECKOUT_BLOCKER_PATTERNS = [
+    (r"缺货|售罄|已售完|无货|库存不足|已下架", 'out_of_stock'),
+    (r"不可配送|不在配送范围|超出配送范围|无法配送|不支持配送|暂不支持配送", 'not_deliverable'),
+    (r"门店休息|商家休息|已打烊|暂停营业|停止接单|暂不接单", 'store_closed'),
+]
+
+
+def detect_checkout_blocker(message: str) -> Optional[str]:
+    """
+    Detect explicit signals that a quote cannot be checked out.
+
+    Returns a reason code ('out_of_stock', 'not_deliverable', 'store_closed')
+    or None when no blocker signal is present.
+    """
+    if not message:
+        return None
+    for pattern, reason in _CHECKOUT_BLOCKER_PATTERNS:
+        if re.search(pattern, message):
+            return reason
+    return None
+
+
+def is_checkout_ready_quote(quote: Optional[Dict]) -> bool:
+    """
+    A quote may take part in lowest-price selection only when it is
+    explicitly checkout-ready AND its payable total is confirmed.
+
+    Note: a confirmed total of 0.0 (a genuinely free, checkout-ready
+    quote) IS eligible; an unknown total (None) never is. Legacy dicts
+    without an explicit checkout_ready flag are treated as not ready,
+    because their eligibility was never established.
+    """
+    if not quote:
+        return False
+    if quote.get('checkout_ready') is not True:
+        return False
+    return quote.get('total_fee') is not None
+
+
+def select_best_quote(quotes):
+    """
+    Return the eligible quote with the lowest confirmed total, or None.
+
+    Accepts any iterable of quote/result dicts that carry total_fee and
+    checkout_ready (e.g. extractor output or platform result dicts).
+    Ineligible quotes (below minimum order, out of stock, undeliverable,
+    unknown total) are ignored no matter how low their stored number is.
+    """
+    eligible = [q for q in quotes if is_checkout_ready_quote(q)]
+    if not eligible:
+        return None
+    return min(eligible, key=lambda q: q['total_fee'])
 
 
 def detect_minimum_price(message: str) -> Optional[str]:

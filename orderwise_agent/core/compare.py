@@ -40,7 +40,7 @@ def compare_prices(
         load_apps_config,
         run_parallel_tasks,
     )
-    from phone_agent.utils.price_extractor import extract_price_from_message
+    from phone_agent.utils.price_extractor import extract_price_from_message, select_best_quote
     
     # 自动加载配置
     model_config = ModelConfig(
@@ -133,23 +133,29 @@ def compare_prices(
         device_manager=None,
     )
     
-    # 提取价格信息
+    # 提取价格信息（total_fee 缺失时保持 None，绝不默认成 0 元）
     platform_results = {}
     for result in results:
         price_data = extract_price_from_message(result.result, app_name=result.app_name)
         if price_data:
             platform_results[result.app_name] = {
-                "price": price_data.get("price", 0),
+                "price": price_data.get("price"),
                 "delivery_fee": price_data.get("delivery_fee", 0),
                 "pack_fee": price_data.get("pack_fee", 0),
-                "total_fee": price_data.get("total_fee", 0),
+                "total_fee": price_data.get("total_fee"),
+                "checkout_ready": price_data.get("checkout_ready", False),
+                "ineligibility_reason": price_data.get("ineligibility_reason"),
             }
-    
-    # 计算最低价格
+
+    # 计算最低价格：只在可下单且金额已确认的报价中选，
+    # 未达起送/缺货/不可配送/金额未知者不入选，真实 0 元报价保留。
     best_price = None
     if platform_results:
-        best_app, best_data = min(platform_results.items(), key=lambda x: x[1]["total_fee"])
-        best_price = {"app": best_app, **best_data}
+        best_entry = select_best_quote(
+            {"app": app, **data} for app, data in platform_results.items()
+        )
+        if best_entry is not None:
+            best_price = dict(best_entry)
     
     return {
         "best_price": best_price,
