@@ -57,7 +57,8 @@ class MetricsCalculator:
         判断标准：
         1. 必需字段：total_fee, delivery_fee, pack_fee 必须存在
         2. 字段值：必须是数字类型，且 >= 0
-        3. total_fee 在 minimum_order 场景允许为 0，其他场景必须 > 0
+        3. minimum_order 场景下，未达起送的正确提取结果是 total_fee=None 且
+           checkout_ready=False（不再允许用 0 元冒充已确认金额）；其他场景 total_fee 必须为数字
         4. delivery_fee 和 pack_fee 允许为 0（表示免费）
         5. price 为可选字段（可以为 None）
         6. 多app任务需要所有app都准确提取才算准确
@@ -109,12 +110,19 @@ class MetricsCalculator:
                 total_fee = price_info.get("total_fee")
                 delivery_fee = price_info.get("delivery_fee")
                 pack_fee = price_info.get("pack_fee")
-                
+
+                # 未达起送场景：total_fee=None + checkout_ready=False 是正确结果
+                if is_minimum_order and total_fee is None and price_info.get("checkout_ready") is False:
+                    if not all(isinstance(fee, (int, float)) and fee >= 0 for fee in [delivery_fee, pack_fee]):
+                        all_apps_accurate = False
+                        break
+                    continue
+
                 if not all(fee is not None for fee in [total_fee, delivery_fee, pack_fee]):
                     all_apps_accurate = False
                     break
-                
-                if not isinstance(total_fee, (int, float)) or (not is_minimum_order and total_fee <= 0):
+
+                if not isinstance(total_fee, (int, float)) or total_fee < 0:
                     all_apps_accurate = False
                     break
                 

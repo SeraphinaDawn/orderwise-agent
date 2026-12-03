@@ -19,7 +19,7 @@ from phone_agent.utils.parallel_executor import (
     load_apps_config,
     run_parallel_tasks,
 )
-from phone_agent.utils.price_extractor import extract_price_from_message
+from phone_agent.utils.price_extractor import extract_price_from_message, select_best_quote
 from mcp_mode.mcp_server.session_manager import get_session_manager, TaskState
 
 # Track pre-checked devices across MCP server lifetime
@@ -545,12 +545,17 @@ def compare_prices_backend(
         if result.success:
             price_info = extract_price_from_message(result.result, app_name=result.app_name)
             if price_info:
+                checkout_ready = price_info.get("checkout_ready") is True and price_info.get("total_fee") is not None
                 platform_result.update({
-                    "status": "success",
+                    # 提取到价格但不可下单（未达起送/缺货/不可配送/总额未知）
+                    # 时标记为 ineligible，不能算作 success 参与最低价筛选。
+                    "status": "success" if checkout_ready else "ineligible",
                     "price": price_info.get("price"),
                     "delivery_fee": price_info.get("delivery_fee", 0.0),
                     "pack_fee": price_info.get("pack_fee", 0.0),
                     "total_fee": price_info.get("total_fee"),
+                    "checkout_ready": checkout_ready,
+                    "ineligibility_reason": price_info.get("ineligibility_reason"),
                 })
             else:
                 platform_result.update({"status": "failed", "error": "无法提取价格信息"})
@@ -563,9 +568,11 @@ def compare_prices_backend(
     
     best_price = None
     if success_results:
-        valid_results = [r for r in success_results if r.get("total_fee") is not None]
-        if valid_results:
-            best_result = min(valid_results, key=lambda x: x["total_fee"])
+        # 只在明确可下单且金额已确认的报价中选最低价；select_best_quote
+        # 会剔除未达起送（旧逻辑曾记为 0 元）、缺货、不可配送、金额未知者，
+        # 但保留真实可结算的 0 元报价。
+        best_result = select_best_quote(success_results)
+        if best_result is not None:
             best_price = {
                 "app": best_result["app"],
                 "total_fee": best_result["total_fee"],
